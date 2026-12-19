@@ -1,0 +1,223 @@
+Variabel utama:
+  X = jumlah malam overthinking dari 7 malam terakhir (diskret, 0..7)
+  Y = menit dari berbaring sampai tertidur pada malam overthinking terakhir (kontinu, Eksponensial)
+  T = waktu mulai tidur, skala jam malam kontinu (Normal)
+"""
+import json, os, re
+import numpy as np, pandas as pd
+from scipy import stats
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(BASE, "..", "Data")
+GAMBAR = os.path.join(BASE, "..", "Gambar")
+os.makedirs(GAMBAR, exist_ok=True)
+
+# ---------------------------------------------------------------- konfigurasi
+# Nomor baris respons pada file mentah (1 = responden pertama) yang dikeluarkan.
+# Responden no. 3 mengisi jam tidur 07:00 -> outlier (instruksi).
+EXCLUDE = [3]
+MIN_RESPONDEN = 50
+
+# ------------------------------------------------------------------ 1. muat data
+raw = pd.read_csv(os.path.join(DATA, "survey_mentah.csv"))
+raw = raw.iloc[:, :7]
+raw.columns = ["cap_waktu", "aktif", "tahun", "jam_asli", "malam_teks", "topik_teks", "menit_asli"]
+raw.insert(0, "no_asli", range(1, len(raw) + 1))
+n_mentah = len(raw)
+
+# ------------------------------------------------------------------ 2. pembersihan
+def jam_ke_desimal(s):
+    h, m, _ = [int(v) for v in str(s).split(":")]
+    return h + m / 60
+
+def ke_skala_malam(h):
+    """Skala jam malam kontinu (PM): 12:00-23:59 tetap; 00:00-05:59 -> +24 (00:30 = 24,5);
+    06:00-11:59 dianggap PM (+12): 10:00 -> 22:00, 11:30 -> 23:30."""
+    if h < 6:   return h + 24
+    if h < 12:  return h + 12
+    return h
+
+def fmt_jam(t):           # 24.5 -> "24:30"
+    t = round(t * 60) / 60
+    return f"{int(t):02d}:{int(round((t % 1) * 60)):02d}"
+
+raw["jam_desimal_asli"] = raw["jam_asli"].map(jam_ke_desimal)
+log = []
+for no in EXCLUDE:
+    r = raw[raw.no_asli == no].iloc[0]
+    log.append(f"Responden no.{no} (jam tidur {r.jam_asli}) dikeluarkan sebagai outlier.")
+df = raw[~raw.no_asli.isin(EXCLUDE)].copy().reset_index(drop=True)
+assert len(df) >= MIN_RESPONDEN, f"Responden tinggal {len(df)} (< {MIN_RESPONDEN})"
+df.insert(0, "id", [f"R{i:02d}" for i in range(1, len(df) + 1)])
+
+df["T"] = df["jam_desimal_asli"].map(ke_skala_malam)
+df["jam_tidur_PM"] = df["T"].map(fmt_jam)
+df["X"] = df["malam_teks"].str.extract(r"^(\d)").astype(int)
+df["Y"] = df["menit_asli"].astype(float)           # seluruhnya sudah dalam menit
+df["tahun_ke"] = df["tahun"].str.extract(r"(\d)").astype(int)
+df["tahun_label"] = df["tahun_ke"].map(lambda v: "Tahun ke-5+" if v == 5 else f"Tahun ke-{v}")
+
+def kat_topik(t, x):
+    s = t.lower()
+    if "tidak overthinking" in s or "tidak mengalami" in s: return "Tidak overthinking"
+    if "skripsi" in s or "tugas" in s or "kuliah" in s or "kerjaan" in s: return "Tugas, kuliah, atau pekerjaan"
+    if "pertemanan" in s or "percintaan" in s: return "Hubungan pertemanan/percintaan"
+    if "masa depan" in s: return "Masa depan dan karier"
+    if "diri sendiri" in s: return "Diri sendiri/kekhawatiran pribadi"
+    if "masa lalu" in s: return "Hal yang sudah terjadi (masa lalu)"
+    if "keluarga" in s: return "Keluarga"
+    return "Lainnya"
+df["topik"] = [kat_topik(t, x) for t, x in zip(df.topik_teks, df.X)]
+
+bersih = df[["id", "no_asli", "cap_waktu", "tahun_label", "jam_asli", "jam_tidur_PM", "T", "X", "Y", "topik", "topik_teks"]]
+bersih.columns = ["ID", "No_asli", "Cap_waktu", "Tahun_kuliah", "Jam_tidur_asli", "Jam_tidur_PM", "T_jam", "X_malam", "Y_menit", "Topik_kategori", "Topik_isian_asli"]
+bersih.to_csv(os.path.join(DATA, "data_bersih.csv"), index=False, encoding="utf-8-sig")
+
+# ------------------------------------------------------------------ 3. deskriptif
+n = len(df); X = df.X.values; Y = df.Y.values; T = df["T"].values
+def ds(a):
+    return dict(n=int(len(a)), mean=float(a.mean()), sd=float(a.std(ddof=1)), var=float(a.var(ddof=1)),
+                min=float(a.min()), q1=float(np.percentile(a, 25)), median=float(np.median(a)),
+                q3=float(np.percentile(a, 75)), max=float(a.max()), skew=float(stats.skew(a, bias=False)))
+R = dict(n_mentah=n_mentah, n=n, log=log, desk=dict(X=ds(X), Y=ds(Y), T=ds(T)))
+R["tahun"] = df.tahun_label.value_counts().sort_index().to_dict()
+R["topik_overthinker"] = df[df.X >= 1].topik.value_counts().to_dict()
+R["n_X0"] = int((X == 0).sum()); R["n_Y0"] = int((Y == 0).sum())
+
+# ------------------------------------------------------------------ 4. X : diskret
+cnt = np.array([(X == k).sum() for k in range(8)])
+pmf_emp = cnt / n; cdf_emp = pmf_emp.cumsum()
+EX = float((np.arange(8) * pmf_emp).sum()); EX2 = float((np.arange(8) ** 2 * pmf_emp).sum())
+VX = EX2 - EX ** 2
+p_hat = EX / 7
+pmf_bin = stats.binom.pmf(np.arange(8), 7, p_hat); cdf_bin = stats.binom.cdf(np.arange(8), 7, p_hat)
+exp_cnt = pmf_bin * n
+# chi-kuadrat: gabungkan kelas dengan frekuensi harapan < 5 (0-1 | 2 | 3 | 4 | 5-7 -> disesuaikan otomatis)
+groups, cur_o, cur_e, cur = [], 0, 0, []
+for k in range(8):
+    cur_o += cnt[k]; cur_e += exp_cnt[k]; cur.append(k)
+    if cur_e >= 5: groups.append((cur, cur_o, cur_e)); cur_o, cur_e, cur = 0, 0, []
+if cur: groups[-1] = (groups[-1][0] + cur, groups[-1][1] + cur_o, groups[-1][2] + cur_e)
+chi2 = sum((o - e) ** 2 / e for _, o, e in groups); dfree = len(groups) - 1 - 1
+R["X"] = dict(cnt=cnt.tolist(), pmf_emp=pmf_emp.tolist(), cdf_emp=cdf_emp.tolist(), E=EX, V=VX, SD=VX ** .5,
+              p_hat=p_hat, pmf_bin=pmf_bin.tolist(), cdf_bin=cdf_bin.tolist(), E_bin=7 * p_hat,
+              V_bin=7 * p_hat * (1 - p_hat), chi2=float(chi2), df=int(dfree), p_chi2=float(1 - stats.chi2.cdf(chi2, dfree)),
+              groups=[(g, int(o), float(e)) for g, o, e in groups],
+              P_ge1=float(pmf_emp[1:].sum()), P_eq7=float(pmf_emp[7]), P_ge4=float(pmf_emp[4:].sum()),
+              P_le2=float(cdf_emp[2]), P_eq0=float(pmf_emp[0]),
+              Pbin_ge4=float(1 - cdf_bin[3]), Pbin_eq7=float(pmf_bin[7]), Pbin_le2=float(cdf_bin[2]), Pbin_ge1=float(1 - pmf_bin[0]))
+
+# ------------------------------------------------------------------ 5. Y : Eksponensial
+lam = 1 / Y.mean()
+Fexp = lambda y: 1 - np.exp(-lam * y)
+edges = [0, 15, 30, 45, 60, np.inf]
+obs = np.array([((Y >= a) & (Y < b)).sum() for a, b in zip(edges[:-1], edges[1:])])
+expp = np.diff([Fexp(e) if np.isfinite(e) else 1 for e in edges]); expn = expp * n
+chi2y = ((obs - expn) ** 2 / expn).sum(); dfy = len(obs) - 1 - 1
+ks = stats.kstest(Y, "expon", args=(0, 1 / lam))
+sub = Y[X >= 1]; lam_sub = 1 / sub.mean()
+R["Y"] = dict(lam=lam, E=1 / lam, V=1 / lam ** 2, SD=1 / lam, median_model=float(np.log(2) / lam), median_emp=float(np.median(Y)),
+              P_gt30=float(np.exp(-lam * 30)), P_gt60=float(np.exp(-lam * 60)), P_le15=float(Fexp(15)),
+              P_30_60=float(Fexp(60) - Fexp(30)), P_gt120=float(np.exp(-lam * 120)),
+              emp_gt30=float((Y > 30).mean()), emp_gt60=float((Y > 60).mean()), emp_le15=float((Y <= 15).mean()),
+              emp_30_60=float(((Y > 30) & (Y <= 60)).mean()), emp_gt120=float((Y > 120).mean()),
+              t90=float(-np.log(0.1) / lam),
+              kelas=["0-<15", "15-<30", "30-<45", "45-<60", "≥60"], obs=obs.tolist(), exp=expn.tolist(),
+              chi2=float(chi2y), df=int(dfy), p_chi2=float(1 - stats.chi2.cdf(chi2y, dfy)), ks_D=float(ks.statistic), ks_p=float(ks.pvalue),
+              sens_n=int(len(sub)), sens_mean=float(sub.mean()), sens_lam=float(lam_sub), sens_gt30=float(np.exp(-lam_sub * 30)),
+              sens_emp_gt30=float((sub > 30).mean()))
+
+# ------------------------------------------------------------------ 6. T : Normal
+mu, s = T.mean(), T.std(ddof=1)
+Fn = lambda t: stats.norm.cdf(t, mu, s)
+sw = stats.shapiro(T)
+tedges = [-np.inf, 23.5, 24.5, 25.5, 26.5, np.inf]
+tobs = np.array([((T >= a) & (T < b)).sum() for a, b in zip(tedges[:-1], tedges[1:])])
+tp = np.diff([0 if e == -np.inf else (1 if e == np.inf else Fn(e)) for e in tedges]); tp[0] = Fn(tedges[1]); tn = tp * n
+chi2t = ((tobs - tn) ** 2 / tn).sum(); dft = len(tobs) - 1 - 2
+R["T"] = dict(mu=mu, s=s, var=s ** 2, P_le24=float(Fn(24)), P_gt25=float(1 - Fn(25)), P_gt26=float(1 - Fn(26)), P_24_26=float(Fn(26) - Fn(24)),
+              emp_le24=float((T <= 24).mean()), emp_gt25=float((T > 25).mean()), emp_gt26=float((T > 26).mean()),
+              emp_24_26=float(((T > 24) & (T <= 26)).mean()),
+              z24=float((24 - mu) / s), z25=float((25 - mu) / s), z26=float((26 - mu) / s),
+              lo=float(mu - 1.96 * s), hi=float(mu + 1.96 * s), emp_in95=float(((T >= mu - 1.96 * s) & (T <= mu + 1.96 * s)).mean()),
+              sw_W=float(sw.statistic), sw_p=float(sw.pvalue),
+              kelas=["<23:30", "23:30-<24:30", "24:30-<25:30", "25:30-<26:30", "≥26:30"], obs=tobs.tolist(), exp=tn.tolist(),
+              chi2=float(chi2t), df=int(dft), p_chi2=float(1 - stats.chi2.cdf(chi2t, dft)),
+              skew=float(stats.skew(T, bias=False)))
+
+# ------------------------------------------------------------------ 7. peluang gabungan/bersyarat
+A = X >= 4; B = Y > 30; C = T > 25
+def P(m): return float(m.mean())
+R["cond"] = dict(P_A=P(A), P_B=P(B), P_C=P(C), P_AB=P(A & B), P_B_given_A=P(B[A]), P_B_given_notA=P(B[~A]),
+                 P_C_given_A=P(C[A]), P_C_given_notA=P(C[~A]), nA=int(A.sum()),
+                 P_AC=P(A & C), r_XY=float(np.corrcoef(X, Y)[0, 1]), r_XT=float(np.corrcoef(X, T)[0, 1]), r_TY=float(np.corrcoef(T, Y)[0, 1]))
+json.dump(R, open(os.path.join(DATA, "hasil_analisis.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False, default=float)
+
+# ------------------------------------------------------------------ 8. grafik
+plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 11, "axes.spines.top": False, "axes.spines.right": False,
+                     "axes.grid": True, "grid.color": "#e3e6ea", "grid.linewidth": .7, "axes.axisbelow": True})
+C1, C2, INK = "#2F5D8C", "#E07B39", "#2b2f36"
+def save(fig, name): fig.tight_layout(); fig.savefig(os.path.join(GAMBAR, name), dpi=200); plt.close(fig)
+ks_ = np.arange(8)
+
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+ax.bar(ks_, pmf_emp, color=C1, width=.62, label="Empiris (data)")
+ax.plot(ks_, pmf_bin, "o-", color=C2, lw=2, ms=7, label=f"Binomial(7; {p_hat:.3f})")
+for k in ks_: ax.text(k, pmf_emp[k] + .006, f"{pmf_emp[k]:.2f}", ha="center", fontsize=9, color=INK)
+ax.set_xlabel("x (jumlah malam overthinking)"); ax.set_ylabel("P(X = x)"); ax.set_title("PMF jumlah malam overthinking", loc="left", fontsize=12, weight="bold")
+ax.legend(frameon=False); save(fig, "g1_pmf_X.png")
+
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+ax.step(np.r_[-1, ks_, 8], np.r_[0, cdf_emp, 1], where="post", color=C1, lw=2.4, label="Empiris")
+ax.step(np.r_[-1, ks_, 8], np.r_[0, cdf_bin, 1], where="post", color=C2, lw=2, ls="--", label="Binomial")
+ax.set_xlim(-.8, 7.8); ax.set_xlabel("x"); ax.set_ylabel("F(x) = P(X ≤ x)"); ax.set_title("CDF jumlah malam overthinking", loc="left", fontsize=12, weight="bold")
+ax.legend(frameon=False, loc="lower right"); save(fig, "g2_cdf_X.png")
+
+yy = np.linspace(0, 190, 400)
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+ax.hist(Y, bins=np.arange(0, 195, 15), density=True, color=C1, alpha=.85, edgecolor="white", label="Histogram data")
+ax.plot(yy, lam * np.exp(-lam * yy), color=C2, lw=2.4, label=f"Eksponensial (λ = {lam:.4f})")
+ax.set_xlabel("y (menit sampai tertidur)"); ax.set_ylabel("Kepadatan f(y)"); ax.set_title("PDF waktu tertidur", loc="left", fontsize=12, weight="bold")
+ax.legend(frameon=False); save(fig, "g3_pdf_Y.png")
+
+ys = np.sort(Y)
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+ax.step(np.r_[0, ys], np.r_[0, np.arange(1, n + 1) / n], where="post", color=C1, lw=2.4, label="Empiris")
+ax.plot(yy, Fexp(yy), color=C2, lw=2, ls="--", label="Eksponensial")
+ax.set_xlabel("y (menit)"); ax.set_ylabel("F(y) = P(Y ≤ y)"); ax.set_title("CDF waktu tertidur", loc="left", fontsize=12, weight="bold")
+ax.legend(frameon=False, loc="lower right"); save(fig, "g4_cdf_Y.png")
+
+tt = np.linspace(21.5, 29, 400)
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+ax.hist(T, bins=np.arange(21.75, 28, .5), density=True, color=C1, alpha=.85, edgecolor="white", label="Histogram data")
+ax.plot(tt, stats.norm.pdf(tt, mu, s), color=C2, lw=2.4, label=f"Normal (μ = {mu:.2f}; σ = {s:.2f})")
+ax.set_xticks(range(22, 29)); ax.set_xticklabels([fmt_jam(v) for v in range(22, 29)])
+ax.set_xlabel("t (jam mulai tidur; 24:00 = tengah malam)"); ax.set_ylabel("Kepadatan f(t)"); ax.set_title("PDF jam mulai tidur", loc="left", fontsize=12, weight="bold")
+ax.legend(frameon=False, loc="upper left"); save(fig, "g5_pdf_T.png")
+
+ts = np.sort(T)
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+ax.step(np.r_[21.5, ts], np.r_[0, np.arange(1, n + 1) / n], where="post", color=C1, lw=2.4, label="Empiris")
+ax.plot(tt, Fn(tt), color=C2, lw=2, ls="--", label="Normal")
+ax.set_xticks(range(22, 29)); ax.set_xticklabels([fmt_jam(v) for v in range(22, 29)])
+ax.set_xlabel("t (jam mulai tidur)"); ax.set_ylabel("F(t)"); ax.set_title("CDF jam mulai tidur", loc="left", fontsize=12, weight="bold")
+ax.legend(frameon=False, loc="lower right"); save(fig, "g6_cdf_T.png")
+
+tp_ = df[df.X >= 1].topik.value_counts().sort_values()
+fig, ax = plt.subplots(figsize=(6.4, 3.6))
+ax.barh(tp_.index, tp_.values, color=C1, height=.6)
+for i, v in enumerate(tp_.values): ax.text(v + .2, i, str(v), va="center", fontsize=10)
+ax.grid(axis="y", visible=False); ax.set_xlabel("Jumlah responden (X ≥ 1)")
+ax.set_title("Topik yang paling sering dipikirkan", loc="left", fontsize=12, weight="bold"); save(fig, "g7_topik.png")
+
+# ------------------------------------------------------------------ 9. xlsx
+with pd.ExcelWriter(os.path.join(DATA, "data_bersih.xlsx")) as w:
+    bersih.to_excel(w, "Data bersih", index=False)
+    raw.drop(columns=["jam_desimal_asli"]).to_excel(w, "Data mentah", index=False)
+    pd.DataFrame({"x": ks_, "frekuensi": cnt, "PMF empiris": pmf_emp, "CDF empiris": cdf_emp, "PMF Binomial": pmf_bin, "CDF Binomial": cdf_bin}).to_excel(w, "PMF-CDF X", index=False)
+
+print(f"Responden mentah {n_mentah} -> bersih {n}")
+print(json.dumps({k: R[k] for k in ["X", "Y", "T", "cond"]}, indent=1, ensure_ascii=False, default=float))
